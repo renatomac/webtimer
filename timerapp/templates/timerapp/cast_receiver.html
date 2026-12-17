@@ -362,6 +362,8 @@
     </div>
 
     <!-- Cast Receiver SDK -->
+    <script src="{% static 'timerapp/timer_sync.js' %}?v=1"></script>
+    <script>TimerSync.startClock("{% url 'timers:clock' %}");</script>
     <script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
 
     <script>
@@ -450,119 +452,36 @@
         }
 
         let localTimerState = null;
-        let receiverInterval = null;
-        let receiverSkewOffset = 0;
-
-        function parseDate(dateStr) {
-            if (!dateStr) return null;
-            const normalized = dateStr.replace(/\.(\d{1,3})\d*/, '.$1');
-            const d = new Date(normalized);
-            if (isNaN(d.getTime())) {
-                return new Date(dateStr.split('.')[0]);
-            }
-            return d;
-        }
-
-        function getTimerStateAt(state, targetTime) {
-            if (state.status !== 'RUNNING' || !state.last_started_at) {
-                return {
-                    status: state.status,
-                    current_state: state.current_state,
-                    current_round: state.current_round,
-                    time_remaining: state.time_remaining
-                };
-            }
-            
-            const lastStarted = parseDate(state.last_started_at);
-            if (!lastStarted || isNaN(lastStarted.getTime())) {
-                return {
-                    status: state.status,
-                    current_state: state.current_state,
-                    current_round: state.current_round,
-                    time_remaining: state.time_remaining
-                };
-            }
-            
-            let elapsed = Math.floor((targetTime - lastStarted) / 1000);
-            if (elapsed <= 0) {
-                return {
-                    status: state.status,
-                    current_state: state.current_state,
-                    current_round: state.current_round,
-                    time_remaining: state.time_remaining
-                };
-            }
-            
-            let status = state.status;
-            let current_state = state.current_state;
-            let current_round = state.current_round;
-            let time_remaining = state.time_remaining;
-            
-            while (elapsed > 0) {
-                if (elapsed < time_remaining) {
-                    time_remaining -= elapsed;
-                    elapsed = 0;
-                } else {
-                    elapsed -= time_remaining;
-                    if (current_state === 'WORK') {
-                        if (current_round < state.rounds) {
-                            current_state = 'REST';
-                            time_remaining = state.interval;
-                        } else {
-                            status = 'DONE';
-                            current_state = 'WORK';
-                            time_remaining = 0;
-                            elapsed = 0;
-                        }
-                    } else { // REST
-                        current_state = 'WORK';
-                        current_round += 1;
-                        time_remaining = state.duration;
-                    }
-                }
-            }
-            
-            return {
-                status,
-                current_state,
-                current_round,
-                time_remaining
-            };
-        }
-
+        let lastPacket = null;
+        let lastFrame = '';
         function updateReceiverTimer(timer) {
-            if (timer.server_time) {
-                receiverSkewOffset = timer.server_time - Date.now();
-            }
+            if (localTimerState && localTimerState.id === timer.id && timer.revision < localTimerState.revision) return;
+            TimerSync.clock.seed(timer.server_time);
             localTimerState = timer;
-            if (receiverInterval) {
-                clearInterval(receiverInterval);
-                receiverInterval = null;
-            }
-            if (timer.status === 'RUNNING') {
-                receiverInterval = setInterval(tickReceiver, 100);
-            }
+            lastPacket = performance.now();
             renderReceiver();
         }
-
-        function tickReceiver() {
-            if (!localTimerState || localTimerState.status !== 'RUNNING') return;
-            const current = getTimerStateAt(localTimerState, new Date(Date.now() + receiverSkewOffset));
-            
-            if (current.status === 'DONE') {
-                clearInterval(receiverInterval);
-                receiverInterval = null;
-                localTimerState.status = 'DONE';
-                localTimerState.time_remaining = 0;
-            }
-            renderReceiverWithValues(current);
-        }
-
         function renderReceiver() {
             if (!localTimerState) return;
-            const current = getTimerStateAt(localTimerState, new Date(Date.now() + receiverSkewOffset));
+            const current = TimerSync.project(localTimerState, TimerSync.clock.now());
+            const frame = [localTimerState.id, localTimerState.revision, current.status, current.current_state,
+                           current.current_round, current.time_remaining].join('/');
+            if (frame === lastFrame) return;
+            lastFrame = frame;
             renderReceiverWithValues(current);
         }
+        setInterval(() => {
+            if (localTimerState && localTimerState.status === 'RUNNING') renderReceiver();
+        }, 50);
+        setInterval(() => {
+            if (lastPacket === null) return;
+            if (performance.now() - lastPacket > 12000) {
+                setStatus('WAITING FOR SENDER', false);
+                return;
+            }
+            const quality = TimerSync.clock.quality();
+            setStatus('LIVE · ' + quality, quality === 'SYNCED');
+        }, 1000);
 
         function formatTime(seconds) {
             const m = Math.floor(seconds / 60);
@@ -577,7 +496,7 @@
             }
             
             const timeStr = formatTime(displayTime);
-            const isWarning = current.current_state === 'WORK' && displayTime < 10;
+            const isWarning = current.status === 'RUNNING' && current.current_state === 'WORK' && current.time_remaining < 10;
             
             let labelText = '';
             if (current.status === 'READY') {
@@ -595,32 +514,17 @@
             };
             
             applyState(renderData);
+            if (current.status === 'PAUSED') labelEl.textContent = 'PAUSED · ' + current.current_state;
         }
 
         // A directly opened TV page follows the selected timer's server state.
         const linkedTimer = new URLSearchParams(window.location.search).get('timer');
         if (linkedTimer && /^\d+$/.test(linkedTimer)) {
-            const stateUrl = "{% url 'timers:state' 0 %}".replace('/0/', '/' + linkedTimer + '/');
-            async function pollLinkedTimer() {
-                try {
-                    const response = await fetch(stateUrl, { cache: 'no-store' });
-                    if (response.redirected) {
-                        window.location.replace("{% url 'login' %}?next=" + encodeURIComponent(window.location.pathname + window.location.search));
-                        return;
-                    }
-                    if (!response.ok) throw new Error('Timer unavailable');
-                    updateReceiverTimer(await response.json());
-                    setStatus('LIVE · SYNCED', true);
-                } catch (error) {
-                    setStatus('RECONNECTING', false);
-                }
-                setTimeout(pollLinkedTimer, 1000);
-            }
-            pollLinkedTimer();
+            const displayUrl = "{% url 'timers:display' 0 %}".replace('/0/', '/' + linkedTimer + '/');
+            window.location.replace(displayUrl);
             return;
         }
 
-        // ── CAST RECEIVER SETUP ───────────────────────────────────
         const context = cast.framework.CastReceiverContext.getInstance();
         const options = new cast.framework.CastReceiverOptions();
         options.disableIdleTimeout = true;
@@ -635,16 +539,13 @@
                     d = JSON.parse(d);
                 } catch (e) {
                     console.error("Error parsing custom message JSON", e);
+                    return;
                 }
             }
             
             if (d && d.status !== undefined && d.duration !== undefined) {
                 updateReceiverTimer(d);
-                setStatus('LIVE · SYNCED', true);
             } else {
-                if (d && d.server_time) {
-                    receiverSkewOffset = d.server_time - Date.now();
-                }
                 applyState(d);
                 setStatus('LIVE · RECEIVING', true);
             }
@@ -660,6 +561,7 @@
         });
 
         context.addEventListener(cast.framework.system.EventType.SENDER_DISCONNECTED, () => {
+            lastPacket = null;
             setStatus('SENDER DISCONNECTED', false);
         });
 

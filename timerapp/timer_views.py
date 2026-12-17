@@ -4,7 +4,9 @@ import secrets
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.mixins import LoginRequiredMixin
-from django.db import transaction
+from django.db import connection, transaction
+from django.db.models import F
+from django.contrib.auth import get_user_model
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse, reverse_lazy
@@ -37,7 +39,11 @@ class TimerListView(LoginRequiredMixin, ListView):
     context_object_name = "timers"
 
     def get_queryset(self):
-        return Timer.objects.filter(user=self.request.user).order_by("-created_at")
+        timers = Timer.objects.filter(user=self.request.user).order_by("-created_at")
+        now = timezone.now()
+        for timer in timers:
+            timer.sync_state(save=False, now=now)
+        return timers
 
 
 class TimerCreateView(LoginRequiredMixin, CreateView):
@@ -84,7 +90,7 @@ class TimerRunView(LoginRequiredMixin, DetailView):
     def get_object(self, queryset=None):
         timer = super().get_object(queryset)
         Timer.objects.filter(pk=timer.pk).update(last_used_at=timezone.now())
-        timer.sync_state()
+        timer.sync_state(save=False)
         return timer
 
     def get_context_data(self, **kwargs):
@@ -114,16 +120,25 @@ def ably_token(request):
     return JsonResponse(token_request)
 
 
+@require_GET
+@never_cache
+def timer_clock(request):
+    # A Cast receiver has no login cookie. This route exposes only UTC time.
+    received = timezone.now()
+    return JsonResponse({"server_received_at": received.isoformat(), "server_time": timezone.now().isoformat()})
+
+
 @login_required
 @require_GET
 @never_cache
 def active_timer_state(request):
     received_at = timezone.now()
-    timer = Timer.objects.filter(user=request.user, status__in=["RUNNING", "PAUSED"]).order_by("pk").first()
-    if timer is None:
-        return JsonResponse({"active": False})
-    timer.sync_state()
-    return JsonResponse(dict(timer.to_dict(), active=True, server_received_at=received_at.isoformat()))
+    candidates = Timer.objects.filter(user=request.user, status__in=["RUNNING", "PAUSED"]).order_by("pk")
+    for timer in candidates:
+        timer.sync_state(save=False, now=received_at)
+        if timer.status != "DONE":
+            return JsonResponse(dict(timer.to_dict(), active=True, server_received_at=received_at.isoformat()))
+    return JsonResponse({"active": False})
 
 
 @login_required
@@ -132,7 +147,7 @@ def active_timer_state(request):
 def timer_state(request, pk):
     received_at = timezone.now()
     timer = get_object_or_404(Timer, pk=pk, user=request.user)
-    timer.sync_state()
+    timer.sync_state(save=False)
     return JsonResponse(dict(timer.to_dict(), server_received_at=received_at.isoformat()))
 
 
@@ -140,7 +155,32 @@ def timer_state(request, pk):
 @require_POST
 def timer_action(request, pk):
     received_at = timezone.now()
-    timer = get_object_or_404(Timer, pk=pk, user=request.user)
+    with transaction.atomic():
+        # Serialize switches across all timers of this user, even when none is active.
+        if connection.vendor == "sqlite":
+            # SQLite has no SELECT FOR UPDATE. Acquire the writer before reading.
+            Timer.objects.filter(pk=pk, user=request.user).update(revision=F("revision"))
+        else:
+            get_user_model().objects.select_for_update().get(pk=request.user.pk)
+        result = _apply_action(request, pk)
+    if isinstance(result, JsonResponse):
+        return result
+    # Timestamp after post-commit publishing, which can take seconds.
+    return JsonResponse(dict(result.to_dict(), server_received_at=received_at.isoformat()))
+
+
+def _save_command(timer):
+    timer.revision += 1
+    timer.save(update_fields=[
+        "status", "current_round", "current_state", "time_remaining", "last_started_at",
+        "paused_fraction_ms", "revision", "updated_at",
+    ])
+    payload = timer.to_dict()
+    transaction.on_commit(lambda: realtime.publish_timer_update(timer.user_id, payload))
+
+
+def _apply_action(request, pk):
+    timer = get_object_or_404(Timer.objects.select_for_update(), pk=pk, user=request.user)
     try:
         data = json.loads(request.body)
     except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
@@ -152,27 +192,37 @@ def timer_action(request, pk):
     if action not in ("start", "pause", "reset", "complete"):
         return JsonResponse({"error": "Invalid or missing action."}, status=400)
 
+    if data.get("revision", timer.revision) != timer.revision:
+        return JsonResponse({"error": "Timer changed. Review the current state and try again."}, status=409)
+
+    now = timezone.now()
+    timer.sync_state(save=False, now=now)
     if action == "complete":
         if timer.status == "READY":
             return JsonResponse(timer.to_dict())
-        if timer.get_current_timer_state()[0] != "DONE":
+        if timer.status != "DONE":
             return JsonResponse({"error": "This workout has not finished."}, status=409)
         action = "reset"
         data = dict(data, confirmed_reset=True)
 
     if action == "start":
         other_timers = list(
-            Timer.objects.filter(user=request.user, status__in=["RUNNING", "PAUSED"])
+            Timer.objects.select_for_update().filter(user=request.user, status__in=["RUNNING", "PAUSED"])
             .exclude(pk=timer.pk)
             .order_by("pk")
         )
+        for other in other_timers:
+            other.sync_state(save=False, now=now)
+        other_timers = [other for other in other_timers if other.status != "DONE"]
         other_ids = [other.pk for other in other_timers]
-        if other_ids and data.get("confirmed_reset_timer_ids") != other_ids:
+        revisions = [other.revision for other in other_timers]
+        if other_ids and (data.get("confirmed_reset_timer_ids") != other_ids
+                          or data.get("confirmed_revisions", revisions) != revisions):
             return JsonResponse({
                 "confirmation_required": True,
                 "message": "Starting this timer will reset these active timers and erase their progress: "
                            + ", ".join(other.name for other in other_timers) + ". Continue?",
-                "confirmation": {"confirmed_reset_timer_ids": other_ids},
+                "confirmation": {"confirmed_reset_timer_ids": other_ids, "confirmed_revisions": revisions},
             }, status=409)
         for other in other_timers:
             other.status = "READY"
@@ -180,24 +230,25 @@ def timer_action(request, pk):
             other.current_round = 1
             other.current_state = "WORK"
             other.last_started_at = None
-            other.save(update_fields=[
-                "status", "time_remaining", "current_round", "current_state", "last_started_at"
-            ])
+            other.paused_fraction_ms = 0
+            _save_command(other)
 
         if timer.status in ("READY", "DONE"):
             timer.status = "RUNNING"
             timer.current_round = 1
             timer.current_state = "WORK"
             timer.time_remaining = timer.duration
-            timer.last_started_at = timezone.now()
+            timer.last_started_at = now
+            timer.paused_fraction_ms = 0
         elif timer.status == "PAUSED":
             timer.status = "RUNNING"
-            timer.last_started_at = timezone.now()
+            timer.last_started_at = now - timezone.timedelta(milliseconds=timer.paused_fraction_ms)
+            timer.paused_fraction_ms = 0
 
     elif action == "pause":
-        timer.sync_state(save=False)
         if timer.status == "RUNNING":
-            _, _, _, remaining = timer.get_current_timer_state()
+            _, _, _, remaining = timer.get_current_timer_state(now)
+            timer.paused_fraction_ms = (now - timer.last_started_at).microseconds // 1000
             timer.status = "PAUSED"
             timer.time_remaining = remaining
             timer.last_started_at = None
@@ -215,11 +266,10 @@ def timer_action(request, pk):
         timer.time_remaining = timer.duration
         timer.last_started_at = None
 
-    timer.save(update_fields=["status", "current_round", "current_state", "time_remaining", "last_started_at"])
-    payload = timer.to_dict()
-    transaction.on_commit(lambda: realtime.publish_timer_update(request.user.pk, payload))
-    # Publishing can take seconds; timestamp the HTTP snapshot after that wait.
-    return JsonResponse(dict(timer.to_dict(), server_received_at=received_at.isoformat()))
+        timer.paused_fraction_ms = 0
+
+    _save_command(timer)
+    return timer
 
 
 @login_required

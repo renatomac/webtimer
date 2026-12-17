@@ -27,15 +27,45 @@ server; logged-in displays use `/timers/ably-token/` to obtain a signed, one-hou
 subscribe-only token request restricted to their own user's channel.
 
 Start, pause, reset, and completion actions publish an `update` event after the
-database commit. The TV display fetches its selected timer on matching events,
-on channel reattachment, and every 30 seconds while connected. If Ably is unavailable,
-it polls every second. Countdown rendering runs locally between snapshots. The TV
+database commit. Both the controller and the TV fetch the selected timer on matching
+events, on channel reattachment, and every 15 seconds while connected. If Ably is
+unavailable, each polls every second. Countdown rendering runs locally between snapshots. The TV
 and controller must be signed in as the same user; the display stays on the timer
 selected in its URL, including ready, paused, and finished states. Publishing failures
 are logged and do not undo timer actions.
 
 The integration uses Ably's documented [signed token request format](https://ably.com/docs/api/token-request-spec)
 and the existing `requests` dependency; no Python Ably SDK is required.
+
+### Clock and Cast test build
+
+Apply migration `0005_timer_sync` with `python manage.py migrate`. On a hosted instance
+also run `python manage.py collectstatic --noinput` and reload the web app. Deploy the
+templates and `timerapp/timer_sync.js` together. Reopen the controller and TV and start
+a fresh Cast session. The Cast developer registration for WebTimer (480DA752) must
+point to the HTTPS `/cast-receiver/` on the same deployment. Use the Cast button
+inside the timer. Mirroring the whole tablet bypasses this receiver.
+
+All three clients calibrate against `/timers/clock/` (public, time only). The initial
+burst uses five samples. A rolling filter estimates time from low-delay samples and
+uses performance.now() between calibrations. The sender transmits snapshots on
+connection, command revision changes and every five seconds for recovery.
+The app keeps immediate start and pause. New controls send the revision with
+commands. Older clients without a revision remain compatible but lack stale-command
+protection. The selected timer's state and actions still require login.
+
+Tap the clock status in the toolbar for transport, best recent round trip (RTT),
+age of the latest accepted sample, revision and Cast send status. SYNCED means a
+recent clock estimate with a low round trip. It does not measure TV input lag.
+POLLING means remote commands may take an additional poll interval to appear.
+CAST SENT indicates message delivery to the SDK, not a rendered TV frame.
+
+Run `python manage.py test` and `node --test timerapp/test_sync.cjs`. For physical
+validation, film the tablet and TV together at 60 or 120 fps during 10 rounds of
+10 seconds with 5 seconds rest. Compare digit changes, the bell, pause/resume,
+zero rest and final reset. Repeat with Open TV timer and with a full class.
+Check recovery after Wi-Fi loss. Cast needs the sender for new commands.
+The local projection continues during interruptions but actions require the server.
 
 On Windows PowerShell (set `DJANGO_DEBUG` in each new terminal):
 

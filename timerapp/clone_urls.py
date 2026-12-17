@@ -5,6 +5,7 @@ from . import timer_views
 app_name = "timers"
 
 urlpatterns = [
+    path("clock/", timer_views.timer_clock, name="clock"),
     path("ably-token/", timer_views.ably_token, name="ably_token"),
     path("open/", timer_views.timer_home, name="home"),
     path("", timer_views.TimerListView.as_view(), name="list"),

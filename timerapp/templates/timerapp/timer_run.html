@@ -743,6 +743,7 @@
 
             <div class="toolbar-tools">
                 <a href="{% url 'timers:display' timer.pk %}" class="tool-btn" target="_blank" rel="noopener"><i class="fas fa-tv" aria-hidden="true"></i> Open TV timer</a>
+                <button type="button" id="syncBadge" class="tool-btn" aria-controls="syncDetails" aria-expanded="false">SYNC</button>
                 <!-- Screen Wake Lock Status Indicator -->
                 <button type="button" id="wakeLockBadge" class="wakelock-badge" aria-pressed="false" title="Tap to toggle screen wake lock (keeps device screen on)">
                     <span class="wakelock-dot"></span>
@@ -765,6 +766,7 @@
             </div>
         </div>
 
+        <div id="syncDetails" hidden style="text-align:center;color:#cfe9ed;font:14px monospace;padding:6px"></div>
         <div id="timerPlayerLayout" class="timer-player-layout" data-layout-version="spotify-side-v2">
         <!-- Core Display Stage -->
         <div class="timer-core-section">
@@ -906,8 +908,10 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<!-- Google Cast SDK -->
-<script type="text/javascript" src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1"></script>
+<script src="{% static 'timerapp/timer_sync.js' %}?v=1"></script>
+    <script>TimerSync.startClock("{% url 'timers:clock' %}");</script>
+    <script src="https://cdn.ably.com/lib/ably.min-2.js"></script>
+<script defer type="text/javascript" src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1"></script>
 
 <!-- Google Cast Logic -->
 <script>
@@ -915,85 +919,6 @@
     const CUSTOM_NAMESPACE = 'urn:x-cast:com.yourdomain.timer';
     
     let castSession = null;
-    window.timerSkewOffset = 0;
-
-    function parseDate(dateStr) {
-        if (!dateStr) return null;
-        const normalized = dateStr.replace(/\.(\d{1,3})\d*/, '.$1');
-        const d = new Date(normalized);
-        if (isNaN(d.getTime())) {
-            return new Date(dateStr.split('.')[0]);
-        }
-        return d;
-    }
-
-    function getTimerStateAt(state, targetTime) {
-        if (state.status !== 'RUNNING' || !state.last_started_at) {
-            return {
-                status: state.status,
-                current_state: state.current_state,
-                current_round: state.current_round,
-                time_remaining: state.time_remaining
-            };
-        }
-        
-        const lastStarted = parseDate(state.last_started_at);
-        if (!lastStarted || isNaN(lastStarted.getTime())) {
-            return {
-                status: state.status,
-                current_state: state.current_state,
-                current_round: state.current_round,
-                time_remaining: state.time_remaining
-            };
-        }
-        
-        let elapsed = Math.floor((targetTime - lastStarted) / 1000);
-        if (elapsed <= 0) {
-            return {
-                status: state.status,
-                current_state: state.current_state,
-                current_round: state.current_round,
-                time_remaining: state.time_remaining
-            };
-        }
-        
-        let status = state.status;
-        let current_state = state.current_state;
-        let current_round = state.current_round;
-        let time_remaining = state.time_remaining;
-        
-        while (elapsed > 0) {
-            if (elapsed < time_remaining) {
-                time_remaining -= elapsed;
-                elapsed = 0;
-            } else {
-                elapsed -= time_remaining;
-                if (current_state === 'WORK') {
-                    if (current_round < state.rounds) {
-                        current_state = 'REST';
-                        time_remaining = state.interval;
-                    } else {
-                        status = 'DONE';
-                        current_state = 'WORK';
-                        time_remaining = 0;
-                        elapsed = 0;
-                    }
-                } else { // REST
-                    current_state = 'WORK';
-                    current_round += 1;
-                    time_remaining = state.duration;
-                }
-            }
-        }
-        
-        return {
-            status,
-            current_state,
-            current_round,
-            time_remaining
-        };
-    }
-    
     window.__onGCastApiAvailable = function(isAvailable) {
         if (isAvailable) {
             initializeCastApi();
@@ -1026,41 +951,33 @@
         }
     }
     
-    function sendTimerUpdate() {
+    let castBusy = false;
+    let castPending = false;
+    let castStatus = 'OFF';
+    async function sendTimerUpdate() {
         if (!castSession || !window.localTimerState) return;
-        
-        const current = getTimerStateAt(window.localTimerState, new Date(Date.now() + (window.timerSkewOffset || 0)));
-        
-        let displayTime = current.time_remaining;
-        if (window.localTimerState.direction === 'UP' && current.current_state === 'WORK') {
-            displayTime = window.localTimerState.duration - current.time_remaining;
+        if (castBusy) { castPending = true; return; }
+        castBusy = true;
+        try {
+            const {id, revision, status, current_state, current_round, time_remaining,
+                   last_started_at, duration, interval, rounds, direction} = window.localTimerState;
+            await castSession.sendMessage(CUSTOM_NAMESPACE, {
+                id, revision, status, current_state, current_round, time_remaining,
+                last_started_at, duration, interval, rounds, direction, server_time: TimerSync.clock.now()
+            });
+            castStatus = 'SENT';
+        } catch {
+            castStatus = 'RETRYING';
+        } finally {
+            castBusy = false;
+            if (castPending) {
+                castPending = false;
+                sendTimerUpdate();
+            }
         }
-        
-        const m = Math.floor(displayTime / 60);
-        const s = displayTime % 60;
-        const timeStr = `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-        const isWarning = current.current_state === 'WORK' && displayTime < 10;
-        
-        let labelText = '';
-        if (current.status === 'READY') {
-            labelText = 'READY';
-        } else if (current.status === 'DONE') {
-            labelText = 'DONE';
-        } else {
-            labelText = `${current.current_state} - Round ${current.current_round}/${window.localTimerState.rounds}`;
-        }
-        
-        const payload = Object.assign({}, window.localTimerState, {
-            time: timeStr,
-            label: labelText,
-            warning: isWarning,
-            server_time: Date.now() + (window.timerSkewOffset || 0)
-        });
-        
-        castSession.sendMessage(CUSTOM_NAMESPACE, payload)
-            .then(() => console.log('Timer state synced with TV'))
-            .catch(err => console.error('Send state failed:', err));
     }
+    // Re-send a snapshot for recovery, independently of the local render loop.
+    setInterval(sendTimerUpdate, 5000);
 </script>
 
 {{ timer.to_dict|json_script:"timer-state-data" }}
@@ -1493,49 +1410,52 @@
                 if (localTimerState.status === 'DONE') sendAction('complete');
             }, 1500);
         }
-        function updateLocalTimerState(timer, requestStartedAt) {
+        let firstSnapshot = true;
+        function updateLocalTimerState(timer) {
+            if (timer.revision < localTimerState.revision) return;
+            const changed = timer.revision !== localTimerState.revision;
+            TimerSync.clock.seed(timer.server_time);
             if (completionReset !== null && timer.status !== 'DONE') {
                 clearTimeout(completionReset);
                 completionReset = null;
             }
-            if (timer.server_time) {
-                const serverTime = new Date(timer.server_time);
-                const received = new Date(timer.server_received_at || timer.server_time);
-                const offset = requestStartedAt === undefined
-                    ? serverTime.getTime() - Date.now()
-                    : ((received.getTime() - requestStartedAt) + (serverTime.getTime() - Date.now())) / 2;
-                if (Number.isFinite(offset)) window.timerSkewOffset = offset;
-            }
             localTimerState = timer;
             window.localTimerState = timer;
-            if (timerInterval) {
+            if (timer.status === 'RUNNING' && !timerInterval) {
+                timerInterval = setInterval(tick, 50);
+            } else if (timer.status !== 'RUNNING') {
                 clearInterval(timerInterval);
                 timerInterval = null;
-            }
-            
-            if (timer.status === 'RUNNING') {
-                timerInterval = setInterval(tick, 100);
             }
             // Screen stays awake regardless of timer status unless the user manually disables it
             if (!wakeLockUserDisabled) {
                 acquireWakeLock();
             }
-            renderLocalState();
+            if (timer.status === 'RUNNING') tick();
+            else {
+                if (timer.status === 'DONE' && window.lastRenderedState?.status === 'RUNNING') playBeep('end');
+                renderLocalStateWithValues(timer);
+            }
+            if (changed || firstSnapshot) {
+                firstSnapshot = false;
+                sendTimerUpdate();
+            }
             if (timer.status === 'DONE') scheduleCompletionReset();
         }
 
         function tick() {
             if (!localTimerState || localTimerState.status !== 'RUNNING') return;
             
-            const current = getTimerStateAt(localTimerState, new Date(Date.now() + (window.timerSkewOffset || 0)));
+            const current = TimerSync.project(localTimerState, TimerSync.clock.now());
             const prevRendered = window.lastRenderedState;
             
-            if (prevRendered) {
-                if (prevRendered.status === 'RUNNING' && current.status === 'DONE') {
+            if (prevRendered && Object.keys(current).every(key => current[key] === prevRendered[key])) return;
+            if (prevRendered && prevRendered.status === 'RUNNING') {
+                if (current.status === 'DONE') {
                     playBeep('end');
                 } else if (prevRendered.current_state === 'WORK' && current.current_state === 'REST') {
                     playBeep('rest');
-                } else if (prevRendered.current_state === 'REST' && current.current_state === 'WORK') {
+                } else if (prevRendered.current_round !== current.current_round && current.current_state === 'WORK') {
                     playBeep('work');
                 } else if (current.status === 'RUNNING') {
                     const tr = current.time_remaining;
@@ -1553,12 +1473,6 @@
                 localTimerState.time_remaining = 0;
             }
             
-            renderLocalStateWithValues(current);
-        }
-
-        function renderLocalState() {
-            if (!localTimerState) return;
-            const current = getTimerStateAt(localTimerState, new Date(Date.now() + (window.timerSkewOffset || 0)));
             renderLocalStateWithValues(current);
         }
 
@@ -1666,35 +1580,10 @@
                 if (btnPause) btnPause.classList.add('d-none');
             }
             
-            if (typeof sendTimerUpdate === 'function') {
-                sendTimerUpdate();
-            }
         }
 
         let actionPending = false;
-        let actionRevision = 0;
-        let refreshingState = false;
-        async function refreshTimerState() {
-            if (actionPending || refreshingState) return;
-            refreshingState = true;
-            const revision = actionRevision;
-            const startedAt = Date.now();
-            const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 8000);
-            try {
-                const response = await fetch(`/timers/${localTimerState.id}/state/`, {
-                    cache: 'no-store', credentials: 'same-origin', signal: controller.signal,
-                });
-                if (!response.ok) return;
-                const data = await response.json();
-                if (!actionPending && revision === actionRevision) updateLocalTimerState(data, startedAt);
-            } catch (error) {
-                // Continue from the last timing anchor until the next refresh.
-            } finally {
-                clearTimeout(timeout);
-                refreshingState = false;
-            }
-        }
+        let refreshAfterAction = false;
         function confirmTimerAction(message) {
             const dialog = document.getElementById('timerConfirmation');
             document.getElementById('timerConfirmationMessage').textContent = message;
@@ -1710,39 +1599,48 @@
                 return;
             }
             actionPending = true;
-            actionRevision += 1;
+            const expectedRevision = localTimerState.revision;
+
             const actionError = document.getElementById('timerActionError');
             actionError.hidden = true;
             if (actionName === 'start' && readPreference('coaching', false) && !isFullscreenActive()) enterFullscreen();
             initAudio();
             const token = getCsrfToken();
             try {
-                const requestStartedAt = Date.now();
+                const controller = new AbortController();
+                const timeout = setTimeout(() => controller.abort(), 10000);
                 const res = await fetch(`/timers/${localTimerState.id}/action/`, {
-                    method: 'POST',
+                    method: 'POST', signal: controller.signal,
                     headers: {
                         'Content-Type': 'application/json',
                         'X-CSRFToken': token,
                         'X-Requested-With': 'XMLHttpRequest'
                     },
-                    body: JSON.stringify({ action: actionName, ...confirmation })
-                });
+                    body: JSON.stringify({ action: actionName, revision: expectedRevision, ...confirmation })
+                }).finally(() => clearTimeout(timeout));
                 
                 const data = await res.json();
                 if (res.status === 409 && data.confirmation_required) {
                     if (await confirmTimerAction(data.message)) {
                         actionPending = false;
-                        return await sendAction(actionName, data.confirmation);
+                        return await sendAction(actionName, {...data.confirmation, revision: expectedRevision});
                     }
                     return;
                 }
                 if (!res.ok) throw new Error(data.error || `Timer action failed (${res.status})`);
-                updateLocalTimerState(data, requestStartedAt);
+                updateLocalTimerState(data);
             } catch (e) {
-                actionError.textContent = 'Could not update timer. Please try again.';
+                refreshAfterAction = true;
+                actionError.textContent = 'Update not confirmed. Check the current timer before trying again.';
                 actionError.hidden = false;
                 console.error(`Error sending action ${actionName}:`, e);
-            } finally { actionPending = false; }
+            } finally {
+                actionPending = false;
+                if (refreshAfterAction) {
+                    refreshAfterAction = false;
+                    refreshTimerState();
+                }
+            }
         }
 
         // =========================================================================
@@ -1775,26 +1673,30 @@
             }
         });
 
-        // Ably Real-time Sync
-        if (window.__ablyInstance) {
-            const ably = window.__ablyInstance;
-            const channel = ably.channels.get("user-{{ request.user.id }}-timer");
-            channel.subscribe('update', (msg) => {
-                const timer = msg.data;
-                if (timer.id === localTimerState.id) {
-                    console.log("Ably received update for this timer", timer);
-                    refreshTimerState();
-                }
-            });
+        let connection = 'CONNECTING';
+        const badge = document.getElementById('syncBadge');
+        const details = document.getElementById('syncDetails');
+        function showSync() {
+            badge.textContent = connection === 'RETRYING' ? connection : TimerSync.clock.quality();
+            details.textContent = connection + ' · ' + TimerSync.clock.diagnostics() +
+                ' · REV ' + localTimerState.revision + ' · CAST ' + (castSession ? castStatus : 'OFF');
         }
-
-        // Initial setup
+        badge.addEventListener('click', () => {
+            details.hidden = !details.hidden;
+            badge.setAttribute('aria-expanded', String(!details.hidden));
+            showSync();
+        });
+        showSync();
+        setInterval(showSync, 1000);
         updateLocalTimerState(localTimerState);
-        refreshTimerState();
-        setInterval(refreshTimerState, 10000);
-        window.addEventListener('online', refreshTimerState);
-        document.addEventListener('visibilitychange', () => {
-            if (!document.hidden) refreshTimerState();
+        const refreshTimerState = TimerSync.watch({
+            id: {{ timer.pk }}, url: "{% url 'timers:state' timer.pk %}",
+            auth: "{% url 'timers:ably_token' %}", channelName: "user-{{ request.user.pk }}-timer",
+            update(state) {
+                if (actionPending && state.revision <= localTimerState.revision) refreshAfterAction = true;
+                else updateLocalTimerState(state);
+            },
+            status(value) { connection = value; showSync(); }
         });
 
         // Restore the saved coaching layout after selecting another timer.
