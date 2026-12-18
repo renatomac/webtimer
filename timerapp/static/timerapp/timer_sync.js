@@ -73,6 +73,37 @@
     }
 
     const clock = new Clock();
+    const runningTimers = new Set();
+
+    // A positive adjustment advances only the receiver's presentation.
+    function castAdvance(ms) {
+        return Number.isFinite(ms) ? Math.max(-250, Math.min(250, Math.round(ms))) : 0;
+    }
+
+    // Schedule each digit from the original anchor, even after a late callback.
+    // Re-read the clock on every wakeup to avoid counting a second too early.
+    function ticker(getState, render, advance = () => 0) {
+        let alarm;
+        function refresh() {
+            clearTimeout(alarm);
+            runningTimers.delete(refresh);
+            const state = getState();
+            if (!state) return;
+            const now = clock.now() + advance();
+            const current = project(state, now);
+            if (current.status === 'RUNNING' && state.last_started_at) {
+                const elapsed = now - parse(state.last_started_at);
+                const delay = 1000 - (elapsed < 0 ? elapsed : elapsed % 1000);
+                if (Number.isFinite(delay)) {
+                    runningTimers.add(refresh);
+                    alarm = setTimeout(refresh, Math.ceil(delay));
+                }
+            }
+            render(current);
+        }
+        return refresh;
+    }
+
     function startClock(url) {
         let generation = 0;
         let alarm;
@@ -88,7 +119,12 @@
             for (let i=0; i<count && id === generation; i++) {
                 try {
                     await get(url, 2500, (...times) => {
-                        if (id === generation) clock.sample(...times);
+                        if (id !== generation) return;
+                        const before = clock.offset;
+                        clock.sample(...times);
+                        if (clock.offset !== before) {
+                            for (const refresh of [...runningTimers]) refresh();
+                        }
                     });
                 } catch { break; }
             }
@@ -152,5 +188,5 @@
         return refresh;
     }
 
-    window.TimerSync = {Clock, clock, project, watch, startClock};
+    window.TimerSync = {Clock, clock, project, watch, startClock, ticker, castAdvance};
 })();

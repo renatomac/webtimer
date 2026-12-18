@@ -1,4 +1,4 @@
-{% load static %}
+{% load static timer_assets %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -41,10 +41,11 @@
             position: absolute;
             top: 5vh;
             left: 5vw;
-            width: min(14vw, 24vh);
+            width: 12vw;
+            max-width: 19vh;
             height: auto;
             pointer-events: none;
-            z-index: 5;
+            z-index: 15;
         }
 
         /* ── VIGNETTE ───────────────────────────────────────────── */
@@ -289,7 +290,6 @@
         /* Keep content inside a TV's overscan-safe area at 720p through 4K. */
         body { padding: 5vh 5vw; }
         .stage { height: 100%; padding: 0; gap: 2vh; min-width: 0; }
-        .receiver-logo { top: 5vh; left: 5vw; width: min(12vw, 19vh); }
         .wall-clock {
             font-size: min(5vw, 8vh);
             letter-spacing: .025em;
@@ -328,7 +328,7 @@
 </head>
 <body>
 
-    <img class="receiver-logo" src="{% static 'timerapp/checkmat200x200.png' %}" alt="Checkmat">
+    <img class="receiver-logo" src="{% checkmat_logo %}" alt="Checkmat" width="200" height="200">
 
     <!-- Atmosphere layers -->
     <div class="vignette"></div>
@@ -362,7 +362,7 @@
     </div>
 
     <!-- Cast Receiver SDK -->
-    <script src="{% static 'timerapp/timer_sync.js' %}?v=1"></script>
+    <script src="{% static 'timerapp/timer_sync.js' %}?v=2"></script>
     <script>TimerSync.startClock("{% url 'timers:clock' %}");</script>
     <script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
 
@@ -459,20 +459,19 @@
             TimerSync.clock.seed(timer.server_time);
             localTimerState = timer;
             lastPacket = performance.now();
-            renderReceiver();
+            refreshDigits();
         }
-        function renderReceiver() {
-            if (!localTimerState) return;
-            const current = TimerSync.project(localTimerState, TimerSync.clock.now());
+        const refreshDigits = TimerSync.ticker(
+            () => localTimerState, renderReceiver,
+            () => TimerSync.castAdvance(localTimerState.castAdvanceMs)
+        );
+        function renderReceiver(current) {
             const frame = [localTimerState.id, localTimerState.revision, current.status, current.current_state,
                            current.current_round, current.time_remaining].join('/');
             if (frame === lastFrame) return;
             lastFrame = frame;
             renderReceiverWithValues(current);
         }
-        setInterval(() => {
-            if (localTimerState && localTimerState.status === 'RUNNING') renderReceiver();
-        }, 50);
         setInterval(() => {
             if (lastPacket === null) return;
             if (performance.now() - lastPacket > 12000) {

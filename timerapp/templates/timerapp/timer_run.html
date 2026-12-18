@@ -766,7 +766,14 @@
             </div>
         </div>
 
-        <div id="syncDetails" hidden style="text-align:center;color:#cfe9ed;font:14px monospace;padding:6px"></div>
+        <div id="syncDetails" hidden style="text-align:center;color:#cfe9ed;font:14px monospace;padding:6px">
+            <div id="syncMetrics"></div>
+            <label for="castAdvance">Cast timing</label>
+            <input type="range" min="-250" max="250" step="10" value="0" id="castAdvance" style="vertical-align:middle">
+            <output for="castAdvance" id="castMs">0 ms</output>
+            <button type="button" class="tool-btn" id="castZero">Reset timing</button>
+            <div>TV late? Move right (+). TV early? Move left (−).</div>
+        </div>
         <div id="timerPlayerLayout" class="timer-player-layout" data-layout-version="spotify-side-v2">
         <!-- Core Display Stage -->
         <div class="timer-core-section">
@@ -908,7 +915,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script src="{% static 'timerapp/timer_sync.js' %}?v=1"></script>
+<script src="{% static 'timerapp/timer_sync.js' %}?v=2"></script>
     <script>TimerSync.startClock("{% url 'timers:clock' %}");</script>
     <script src="https://cdn.ably.com/lib/ably.min-2.js"></script>
 <script defer type="text/javascript" src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1"></script>
@@ -919,6 +926,7 @@
     const CUSTOM_NAMESPACE = 'urn:x-cast:com.yourdomain.timer';
     
     let castSession = null;
+    let castAdvanceMs = 0;
     window.__onGCastApiAvailable = function(isAvailable) {
         if (isAvailable) {
             initializeCastApi();
@@ -963,7 +971,7 @@
                    last_started_at, duration, interval, rounds, direction} = window.localTimerState;
             await castSession.sendMessage(CUSTOM_NAMESPACE, {
                 id, revision, status, current_state, current_round, time_remaining,
-                last_started_at, duration, interval, rounds, direction, server_time: TimerSync.clock.now()
+                last_started_at, duration, interval, rounds, direction, castAdvanceMs, server_time: TimerSync.clock.now()
             });
             castStatus = 'SENT';
         } catch {
@@ -1007,7 +1015,7 @@
         // State variables
         let localTimerState = JSON.parse(document.getElementById('timer-state-data').textContent);
         window.localTimerState = localTimerState;
-        let timerInterval = null;
+        const refreshDigits = TimerSync.ticker(() => localTimerState, tick);
         window.lastRenderedState = null;
         function readPreference(key, fallback) {
             try { const value = localStorage.getItem('lzbjj.timer.' + key); return value === null ? fallback : JSON.parse(value); } catch (_) { return fallback; }
@@ -1421,21 +1429,11 @@
             }
             localTimerState = timer;
             window.localTimerState = timer;
-            if (timer.status === 'RUNNING' && !timerInterval) {
-                timerInterval = setInterval(tick, 50);
-            } else if (timer.status !== 'RUNNING') {
-                clearInterval(timerInterval);
-                timerInterval = null;
-            }
             // Screen stays awake regardless of timer status unless the user manually disables it
             if (!wakeLockUserDisabled) {
                 acquireWakeLock();
             }
-            if (timer.status === 'RUNNING') tick();
-            else {
-                if (timer.status === 'DONE' && window.lastRenderedState?.status === 'RUNNING') playBeep('end');
-                renderLocalStateWithValues(timer);
-            }
+            refreshDigits();
             if (changed || firstSnapshot) {
                 firstSnapshot = false;
                 sendTimerUpdate();
@@ -1443,10 +1441,12 @@
             if (timer.status === 'DONE') scheduleCompletionReset();
         }
 
-        function tick() {
-            if (!localTimerState || localTimerState.status !== 'RUNNING') return;
-            
-            const current = TimerSync.project(localTimerState, TimerSync.clock.now());
+        function tick(current) {
+            if (localTimerState.status !== 'RUNNING') {
+                if (current.status === 'DONE' && window.lastRenderedState?.status === 'RUNNING') playBeep('end');
+                renderLocalStateWithValues(current);
+                return;
+            }
             const prevRendered = window.lastRenderedState;
             
             if (prevRendered && Object.keys(current).every(key => current[key] === prevRendered[key])) return;
@@ -1466,8 +1466,6 @@
             }
             
             if (current.status === 'DONE') {
-                clearInterval(timerInterval);
-                timerInterval = null;
                 localTimerState.status = 'DONE';
                 scheduleCompletionReset();
                 localTimerState.time_remaining = 0;
@@ -1676,9 +1674,30 @@
         let connection = 'CONNECTING';
         const badge = document.getElementById('syncBadge');
         const details = document.getElementById('syncDetails');
+        const advance = document.getElementById('castAdvance');
+        const castMs = document.getElementById('castMs');
+        function previewAdvance() {
+            const value = advance.valueAsNumber;
+            castMs.value = (value > 0 ? '+' : '') + value + ' ms';
+        }
+        function applyAdvance() {
+            castAdvanceMs = TimerSync.castAdvance(advance.valueAsNumber);
+            savePreference('castAdvanceMs', castAdvanceMs);
+            previewAdvance();
+            sendTimerUpdate();
+        }
+        castAdvanceMs = TimerSync.castAdvance(readPreference('castAdvanceMs', 0));
+        advance.value = castAdvanceMs;
+        previewAdvance();
+        advance.addEventListener('input', previewAdvance);
+        advance.addEventListener('change', applyAdvance);
+        document.getElementById('castZero').addEventListener('click', () => {
+            advance.value = 0;
+            applyAdvance();
+        });
         function showSync() {
             badge.textContent = connection === 'RETRYING' ? connection : TimerSync.clock.quality();
-            details.textContent = connection + ' · ' + TimerSync.clock.diagnostics() +
+            document.getElementById('syncMetrics').textContent = connection + ' · ' + TimerSync.clock.diagnostics() +
                 ' · REV ' + localTimerState.revision + ' · CAST ' + (castSession ? castStatus : 'OFF');
         }
         badge.addEventListener('click', () => {

@@ -126,7 +126,8 @@ class TimerWorkflowTests(TestCase):
     def test_cast_receiver_renders(self):
         response = self.client.get(reverse("cast_receiver"))
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "receiver-logo")
+        self.assertContains(response, 'class="receiver-logo" src="data:image/png;base64,iVBOR')
+        self.assertContains(response, "timer_sync.js?v=2")
         self.assertContains(response, "12:00:00 AM")
         self.assertIn("no-store", response.headers["Cache-Control"])
 

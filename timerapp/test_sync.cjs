@@ -41,3 +41,36 @@ test('exclude server processing, reject long delays and resist asymmetric jitter
     clock.sample(150000, start+150080, start+150080, 150080);
     assert.equal(clock.samples.length, 1);
 });
+
+test('ticker aligns to the original timestamp, catches up and stops on pause', t => {
+    const {clock, ticker, castAdvance} = window.TimerSync;
+    let now = start + 724.1;
+    let delay, frame, offset = 0;
+    const snapshot = {...state};
+    t.mock.method(clock, 'now', () => now);
+    t.mock.method(global, 'setTimeout', (_, ms) => { delay = ms; return 1; });
+    t.mock.method(global, 'clearTimeout', () => { delay = null; });
+    const refresh = ticker(() => snapshot, current => { frame = current; }, () => castAdvance(offset));
+    refresh();
+    assert.equal(delay, 276);
+    now = start + 2033;
+    refresh();
+    assert.equal(frame.time_remaining, 8);
+    assert.equal(delay, 967);
+    now = start + 9970;
+    offset = 40;
+    refresh();
+    assert.equal(frame.current_state, 'REST');
+    assert.equal(delay, 990);
+    offset = -30;
+    refresh();
+    assert.equal(frame.current_state, 'WORK');
+    assert.equal(delay, 60);
+    snapshot.status = 'PAUSED';
+    refresh();
+    assert.equal(delay, null);
+    assert.equal(frame.time_remaining, state.time_remaining);
+    assert.equal(castAdvance(Infinity), 0);
+    assert.equal(castAdvance(350), 250);
+    assert.equal(castAdvance(-350), -250);
+});

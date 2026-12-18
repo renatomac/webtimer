@@ -60,6 +60,14 @@ recent clock estimate with a low round trip. It does not measure TV input lag.
 POLLING means remote commands may take an additional poll interval to appear.
 CAST SENT indicates message delivery to the SDK, not a rendered TV frame.
 
+The controller, Cast receiver and direct TV page schedule each digit at the next
+whole second of the workout. To compensate for a consistent TV processing delay,
+tap the sync badge and adjust **Cast timing**. Start at zero. If the TV changes
+three frames late in a 60 fps recording, try +50 ms. Move left if it changes early.
+The setting is saved in this controller browser for all Cast sessions. Reset timing
+restores zero. It only shifts the projected Cast countdown, not the server clock,
+audio, direct TV page or the network delivery of commands.
+
 Run `python manage.py test` and `node --test timerapp/test_sync.cjs`. For physical
 validation, film the tablet and TV together at 60 or 120 fps during 10 rounds of
 10 seconds with 5 seconds rest. Compare digit changes, the bell, pause/resume,

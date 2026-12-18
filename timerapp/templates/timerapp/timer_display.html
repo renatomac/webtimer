@@ -1,4 +1,4 @@
-{% load static %}
+{% load static timer_assets %}
 <!DOCTYPE html>
 <html>
 <head>
@@ -301,11 +301,11 @@
 </head>
 <body>
     <header class="tv-header">
-        <img class="tv-logo" src="{% static 'timerapp/checkmat200x200.png' %}" alt="Checkmat" width="200" height="200">
+        <img class="tv-logo" src="{% checkmat_logo %}" alt="Checkmat" width="200" height="200">
         <time class="wall-clock" id="wallClock" aria-label="Current local time">--:--:--</time>
     </header>
     <div class="bg-logo">
-        <img src="{% static 'crm/img/LZBJJ_White.png' %}" alt="" onerror="this.style.display='none'">
+        <img src="{% checkmat_logo %}" alt="" onerror="this.style.display='none'">
     </div>
 
     <div class="vignette"></div>
@@ -333,7 +333,7 @@
         <div class="brand">LZBJJ · FIGHT TIMER</div>
     </div>
 
-    <script src="{% static 'timerapp/timer_sync.js' %}?v=1"></script>
+    <script src="{% static 'timerapp/timer_sync.js' %}?v=2"></script>
     <script>TimerSync.startClock("{% url 'timers:clock' %}");</script>
     <script src="https://cdn.ably.com/lib/ably.min-2.js"></script>
     <script>
@@ -388,15 +388,13 @@
             if (activeTimerState && state.revision < activeTimerState.revision) return;
             TimerSync.clock.seed(state.server_time);
             activeTimerState = state;
-            render();
+            refreshDigits();
         }
 
         let lastFrame;
         let finishCheck;
-        function render() {
-            if (!activeTimerState) return;
-
-            const current = TimerSync.project(activeTimerState, TimerSync.clock.now());
+        const refreshDigits = TimerSync.ticker(() => activeTimerState, render);
+        function render(current) {
             const frame = [activeTimerState.revision, current.status, current.current_state,
                            current.current_round, current.time_remaining, activeTimerState.direction,
                            activeTimerState.duration, activeTimerState.rounds].join('/');
@@ -453,11 +451,6 @@
 
         }
 
-        function tick() {
-            if (!activeTimerState || activeTimerState.status !== 'RUNNING') return;
-            render();
-        }
-
         const refresh = TimerSync.watch({
             id: timerId, url: pollUrl,
             auth: "{% url 'timers:ably_token' %}", channelName: "user-{{ request.user.pk }}-timer",
@@ -465,7 +458,6 @@
             status(value) { connection = value; showSyncStatus(); }
         });
         setInterval(showSyncStatus, 1000);
-        setInterval(tick, 50);
     })();
     </script>
 </body>
